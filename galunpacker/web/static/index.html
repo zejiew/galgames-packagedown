@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GalUnpacker Studio — 万用 Galgame 解包器</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-badge">GU</div>
+        <div>
+          <h1>GalUnpacker Studio</h1>
+          <p class="subtitle">万用 Galgame 引擎解包器 · CG / 立绘 / 背景 / OP·ED / 语音 / 剧情文本</p>
+        </div>
+      </div>
+      <div class="bridge-badges" id="bridgeBadges">
+        <span class="badge muted">正在检测引擎...</span>
+      </div>
+    </header>
+
+    <main class="main-grid">
+      <!-- Left Control Panel -->
+      <section class="panel control-panel">
+        <h2>1. 选择游戏目录或封包</h2>
+
+        <div class="dropzone" id="dropzone">
+          <div class="drop-icon">📦</div>
+          <div class="drop-text">拖拽封包文件到此处上传解包</div>
+          <div class="drop-sub">支持 .xp3 / .rpa / .pfs / .rgssad / .nsa / .arc / .ypf / .int / .zip / .pak 等</div>
+          <input type="file" id="fileInput" hidden />
+        </div>
+
+        <div class="form-group">
+          <label for="targetPath">或输入本地游戏安装目录 / 封包绝对路径</label>
+          <div class="input-row">
+            <input type="text" id="targetPath" placeholder="例如：D:\Games\MyGalgame 或 D:\Games\data.xp3" />
+            <button class="btn secondary" id="scanBtn">扫描识别</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="outputDir">解包输出目录</label>
+          <input type="text" id="outputDir" value="./extracted_output" />
+        </div>
+
+        <div class="form-group">
+          <label>提取资源分类</label>
+          <div class="category-pills" id="categoryPills">
+            <label class="pill active"><input type="checkbox" value="cg" checked />CG 插画</label>
+            <label class="pill active"><input type="checkbox" value="sprite" checked />角色立绘</label>
+            <label class="pill active"><input type="checkbox" value="bg" checked />场景背景</label>
+            <label class="pill active"><input type="checkbox" value="video" checked />OP / ED 视频</label>
+            <label class="pill active"><input type="checkbox" value="audio" checked />BGM / 语音</label>
+            <label class="pill active"><input type="checkbox" value="script" checked />剧情文本</label>
+            <label class="pill"><input type="checkbox" value="ui" />界面素材</label>
+            <label class="pill"><input type="checkbox" value="other" />其他</label>
+          </div>
+        </div>
+
+        <div class="options-grid">
+          <label class="toggle"><input type="checkbox" id="optConvertImg" checked /> 自动转换 TLG/BMP/WebP → PNG</label>
+          <label class="toggle"><input type="checkbox" id="optParseScript" checked /> 解析剧情文本并导出 TXT/JSON</label>
+          <label class="toggle"><input type="checkbox" id="optOrganize" checked /> 按资源分类自动建文件夹</label>
+          <label class="toggle"><input type="checkbox" id="optTranscode" /> FFmpeg 自动转码老旧视频为 MP4</label>
+          <label class="toggle"><input type="checkbox" id="optBridge" checked /> 启用 GARbro 外部引擎兜底</label>
+          <label class="toggle"><input type="checkbox" id="optCarver" checked /> 启用二进制特征兜底扫描</label>
+        </div>
+
+        <button class="btn primary full-width" id="extractBtn">🚀 开始高速解包</button>
+
+        <div class="progress-box hidden" id="progressBox">
+          <div class="progress-header">
+            <span id="progressMsg">准备中...</span>
+            <span id="progressPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progressFill"></div>
+          </div>
+          <div class="progress-file" id="progressFile"></div>
+        </div>
+
+        <details class="engines-drawer">
+          <summary>查看已支持的引擎列表 (<span id="engineCount">0</span>)</summary>
+          <div id="engineList" class="engine-list"></div>
+        </details>
+      </section>
+
+      <!-- Right Preview & Results Workspace -->
+      <section class="panel workspace-panel">
+        <div class="tabs">
+          <button class="tab active" data-tab="overview">概览 / 扫描结果</button>
+          <button class="tab" data-tab="cg">CG 插画 <span class="cnt" id="cnt-cg">0</span></button>
+          <button class="tab" data-tab="sprite">角色立绘 <span class="cnt" id="cnt-sprite">0</span></button>
+          <button class="tab" data-tab="bg">场景背景 <span class="cnt" id="cnt-bg">0</span></button>
+          <button class="tab" data-tab="video">OP / ED <span class="cnt" id="cnt-video">0</span></button>
+          <button class="tab" data-tab="audio">音频 <span class="cnt" id="cnt-audio">0</span></button>
+          <button class="tab" data-tab="script">剧情阅读器 <span class="cnt" id="cnt-script">0</span></button>
+        </div>
+
+        <div class="tab-content" id="tab-overview">
+          <div class="empty-state" id="overviewEmpty">
+            <div class="empty-emoji">✨</div>
+            <h3>拖入封包或输入游戏路径即可开始</h3>
+            <p>支持 KiriKiri (XP3/TLG)、Ren'Py (RPA)、Artemis (PFS)、RPG Maker、NScripter、BGI、Majiro、YU-RIS、CatSystem2、Unity 及通用特征提取。</p>
+          </div>
+          <div id="overviewContent" class="hidden"></div>
+        </div>
+
+        <div class="tab-content hidden" id="tab-gallery">
+          <div class="gallery-grid" id="galleryGrid"></div>
+        </div>
+
+        <div class="tab-content hidden" id="tab-media">
+          <div class="media-list" id="mediaList"></div>
+        </div>
+
+        <div class="tab-content hidden" id="tab-script">
+          <div class="script-toolbar">
+            <input type="text" id="dialogueSearch" placeholder="搜索角色名或剧情台词关键字..." />
+            <span id="dialogueStats" class="muted"></span>
+          </div>
+          <div class="dialogue-list" id="dialogueList"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox hidden" id="lightbox">
+    <div class="lightbox-inner">
+      <button class="lightbox-close" id="lightboxClose">✕</button>
+      <img id="lightboxImg" src="" alt="preview" />
+      <div class="lightbox-caption" id="lightboxCaption"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
