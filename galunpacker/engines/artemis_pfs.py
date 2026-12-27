@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import struct
 from pathlib import Path
-from typing import List
+from typing import BinaryIO, Iterator, List
 
+from galunpacker.core.crypto import xor_repeating_key
 from galunpacker.core.models import ArchiveEntry
-from galunpacker.engines.base import BaseArchiveEngine
+from galunpacker.engines.base import ArchiveSession, BaseArchiveEngine, ThreadLocalFileSession
 
 
 class ArtemisPFSEngine(BaseArchiveEngine):
@@ -44,7 +46,8 @@ class ArtemisPFSEngine(BaseArchiveEngine):
                 break
             name_len = struct.unpack_from("<I", index_bytes, pos)[0]
             pos += 4
-            if pos + name_len + 12 > len(index_bytes):
+            min_meta = 20 if version == "2" else 12
+            if pos + name_len + min_meta > len(index_bytes):
                 break
             raw_name = index_bytes[pos : pos + name_len]
             pos += name_len
@@ -55,10 +58,14 @@ class ArtemisPFSEngine(BaseArchiveEngine):
             name = name.replace("\\", "/").lstrip("/")
 
             if version == "2":
-                # pf2 has 4 extra unknown bytes before offset/size in some builds
-                _unk, offset, size = struct.unpack_from("<III", index_bytes, pos)
-                pos += 12
+                # pf2 stores 3 extra uint32 header/metadata fields before offset & size (20 bytes total)
+                if pos + 20 > len(index_bytes):
+                    break
+                _u1, _u2, _u3, offset, size = struct.unpack_from("<IIIII", index_bytes, pos)
+                pos += 20
             else:
+                if pos + 12 > len(index_bytes):
+                    break
                 _unk, offset, size = struct.unpack_from("<III", index_bytes, pos)
                 pos += 12
 
@@ -77,14 +84,22 @@ class ArtemisPFSEngine(BaseArchiveEngine):
             )
         return entries
 
-    def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
-        with path.open("rb") as f:
-            f.seek(entry.offset)
-            data = bytearray(f.read(entry.size))
-
+    def read_entry_from_file(self, fh: BinaryIO, path: Path, entry: ArchiveEntry) -> bytes:
+        fh.seek(entry.offset)
+        data = fh.read(entry.size)
         key: bytes = entry.extra.get("key", b"")
         if key:
-            key_len = len(key)
-            for i in range(len(data)):
-                data[i] ^= key[i % key_len]
-        return bytes(data)
+            return xor_repeating_key(data, key)
+        return data
+
+    def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
+        with path.open("rb") as f:
+            return self.read_entry_from_file(f, path, entry)
+
+    @contextmanager
+    def open_session(self, path: Path) -> Iterator[ArchiveSession]:
+        session = ThreadLocalFileSession(self, path)
+        try:
+            yield session
+        finally:
+            session.close()

@@ -7,7 +7,11 @@ import sys
 from galunpacker.cli.app import app
 
 if __name__ == "__main__":
-    # If launched with no arguments, default to starting the Web Studio GUI
+    # When double-clicked as a frozen Windows .exe, launch the Native Desktop GUI;
+    # from source with no args, default to Web Studio.
     if len(sys.argv) == 1:
-        sys.argv.append("web")
+        if getattr(sys, "frozen", False):
+            sys.argv.append("gui")
+        else:
+            sys.argv.append("web")
     app()

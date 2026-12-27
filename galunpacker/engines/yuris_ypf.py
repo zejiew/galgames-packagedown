@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import struct
 import zlib
 from pathlib import Path
-from typing import List
+from typing import BinaryIO, Iterator, List
 
+from galunpacker.core.crypto import xor_single_byte
 from galunpacker.core.models import ArchiveEntry
-from galunpacker.engines.base import BaseArchiveEngine
+from galunpacker.engines.base import ArchiveSession, BaseArchiveEngine, ThreadLocalFileSession
 
 
 class YurisYPFEngine(BaseArchiveEngine):
@@ -42,7 +44,7 @@ class YurisYPFEngine(BaseArchiveEngine):
             pos += 1
             if pos + name_len + 18 > total:
                 break
-            raw_name = bytes(b ^ 0xFF for b in index_data[pos : pos + name_len])
+            raw_name = xor_single_byte(index_data[pos : pos + name_len], 0xFF)
             pos += name_len
             name = raw_name.decode("cp932", errors="replace").replace("\\", "/").lstrip("/")
 
@@ -69,13 +71,24 @@ class YurisYPFEngine(BaseArchiveEngine):
             )
         return entries
 
-    def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
-        with path.open("rb") as f:
-            f.seek(entry.offset)
-            raw = f.read(entry.compressed_size)
+    def read_entry_from_file(self, fh: BinaryIO, path: Path, entry: ArchiveEntry) -> bytes:
+        fh.seek(entry.offset)
+        raw = fh.read(entry.compressed_size)
         if entry.is_compressed:
             try:
                 return zlib.decompress(raw)
             except zlib.error:
                 return raw
         return raw
+
+    def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
+        with path.open("rb") as f:
+            return self.read_entry_from_file(f, path, entry)
+
+    @contextmanager
+    def open_session(self, path: Path) -> Iterator[ArchiveSession]:
+        session = ThreadLocalFileSession(self, path)
+        try:
+            yield session
+        finally:
+            session.close()

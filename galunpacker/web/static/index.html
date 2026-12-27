@@ -3,17 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GalUnpacker Studio — 万用 Galgame 解包器</title>
+  <title>GalUnpacker Studio — 万用 Galgame 解包器 | 构建 by 星汐&zejiew</title>
+  <link rel="icon" type="image/png" href="/static/icon.png" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <div class="logo-badge">GU</div>
+        <div class="logo-badge"><img src="/static/icon.png" alt="GalUnpacker" /></div>
         <div>
           <h1>GalUnpacker Studio</h1>
-          <p class="subtitle">万用 Galgame 引擎解包器 · CG / 立绘 / 背景 / OP·ED / 语音 / 剧情文本</p>
+          <p class="subtitle">万用 Galgame 引擎解包器 · CG / 立绘 / 背景 / OP·ED / 语音 / 剧情文本 · <span class="credit-inline">构建 by 星汐&amp;zejiew</span></p>
         </div>
       </div>
       <div class="bridge-badges" id="bridgeBadges">
@@ -69,7 +70,10 @@
           <label class="toggle"><input type="checkbox" id="optCarver" checked /> 启用二进制特征兜底扫描</label>
         </div>
 
-        <button class="btn primary full-width" id="extractBtn">🚀 开始高速解包</button>
+        <div class="action-row">
+          <button class="btn primary full-width" id="extractBtn">🚀 开始高速解包</button>
+          <button class="btn danger hidden" id="cancelBtn">⏹ 取消</button>
+        </div>
 
         <div class="progress-box hidden" id="progressBox">
           <div class="progress-header">
@@ -98,42 +102,84 @@
           <button class="tab" data-tab="video">OP / ED <span class="cnt" id="cnt-video">0</span></button>
           <button class="tab" data-tab="audio">音频 <span class="cnt" id="cnt-audio">0</span></button>
           <button class="tab" data-tab="script">剧情阅读器 <span class="cnt" id="cnt-script">0</span></button>
+          <button class="tab" data-tab="ui">界面素材 <span class="cnt" id="cnt-ui">0</span></button>
+          <button class="tab" data-tab="other">其他 <span class="cnt" id="cnt-other">0</span></button>
         </div>
 
         <div class="tab-content" id="tab-overview">
           <div class="empty-state" id="overviewEmpty">
             <div class="empty-emoji">✨</div>
             <h3>拖入封包或输入游戏路径即可开始</h3>
-            <p>支持 KiriKiri (XP3/TLG)、Ren'Py (RPA)、Artemis (PFS)、RPG Maker、NScripter、BGI、Majiro、YU-RIS、CatSystem2、Unity 及通用特征提取。</p>
+            <p>支持 KiriKiri (XP3/EXE/TLG5·6)、Ren'Py (RPA/RPYC)、Artemis (PFS)、RPG Maker、NScripter、BGI、Majiro、YU-RIS、CatSystem2、Unity 及通用特征提取。</p>
           </div>
           <div id="overviewContent" class="hidden"></div>
         </div>
 
         <div class="tab-content hidden" id="tab-gallery">
+          <div class="workspace-toolbar">
+            <input type="text" id="gallerySearch" placeholder="按文件名筛选当前分类图像..." />
+            <span id="galleryStats" class="muted"></span>
+          </div>
           <div class="gallery-grid" id="galleryGrid"></div>
+          <div class="load-more-wrap hidden" id="galleryLoadMoreWrap">
+            <button class="btn secondary" id="galleryLoadMore">加载更多图像</button>
+          </div>
         </div>
 
         <div class="tab-content hidden" id="tab-media">
+          <div class="workspace-toolbar hidden" id="audioSubfilterBar">
+            <div class="subfilter-pills" id="audioSubfilters">
+              <button class="subpill active" data-sub="all">全部音频</button>
+              <button class="subpill" data-sub="bgm">BGM 音乐</button>
+              <button class="subpill" data-sub="voice">角色语音</button>
+              <button class="subpill" data-sub="se">音效 SE</button>
+              <button class="subpill" data-sub="other">未细分</button>
+            </div>
+            <span id="mediaStats" class="muted"></span>
+          </div>
           <div class="media-list" id="mediaList"></div>
+          <div class="load-more-wrap hidden" id="mediaLoadMoreWrap">
+            <button class="btn secondary" id="mediaLoadMore">加载更多音视频</button>
+          </div>
         </div>
 
         <div class="tab-content hidden" id="tab-script">
           <div class="script-toolbar">
             <input type="text" id="dialogueSearch" placeholder="搜索角色名或剧情台词关键字..." />
             <span id="dialogueStats" class="muted"></span>
+            <div class="script-actions hidden" id="dialogueExportActions">
+              <a class="btn secondary btn-sm" id="downloadTxtBtn" href="#" download="all_dialogues.txt">下载 TXT</a>
+              <a class="btn secondary btn-sm" id="downloadJsonBtn" href="#" download="all_dialogues.json">下载 JSON</a>
+            </div>
           </div>
           <div class="dialogue-list" id="dialogueList"></div>
+          <div class="load-more-wrap hidden" id="dialogueLoadMoreWrap">
+            <button class="btn secondary" id="dialogueLoadMore">加载更多台词</button>
+          </div>
+        </div>
+
+        <div class="tab-content hidden" id="tab-other">
+          <div id="otherList"></div>
         </div>
       </section>
     </main>
+
+    <footer class="app-footer">
+      GalUnpacker Studio · 构建 by 星汐&amp;zejiew
+    </footer>
   </div>
 
   <!-- Lightbox Modal -->
   <div class="lightbox hidden" id="lightbox">
     <div class="lightbox-inner">
-      <button class="lightbox-close" id="lightboxClose">✕</button>
+      <button class="lightbox-close" id="lightboxClose" title="关闭 (Esc)">✕</button>
+      <button class="lightbox-nav prev" id="lightboxPrev" title="上一张 (←)">‹</button>
       <img id="lightboxImg" src="" alt="preview" />
-      <div class="lightbox-caption" id="lightboxCaption"></div>
+      <button class="lightbox-nav next" id="lightboxNext" title="下一张 (→)">›</button>
+      <div class="lightbox-bar">
+        <div class="lightbox-caption" id="lightboxCaption"></div>
+        <a class="btn secondary btn-sm" id="lightboxDownload" href="#" download>下载原图</a>
+      </div>
     </div>
   </div>
 

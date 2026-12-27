@@ -6,8 +6,11 @@ import importlib.util
 from pathlib import Path
 from typing import Dict, List, Optional, Type
 
+from galunpacker.core.logging_utils import get_logger
 from galunpacker.core.models import EngineInfo
 from galunpacker.engines.base import BaseArchiveEngine
+
+logger = get_logger("registry")
 
 
 class EngineRegistry:
@@ -53,32 +56,39 @@ class EngineRegistry:
             try:
                 if engine.can_handle(path, header):
                     return engine
-            except Exception:
+            except Exception as exc:
+                logger.debug("Engine %s can_handle(%s) failed: %s", engine.engine_id, path.name, exc)
                 continue
         return None
 
     def load_external_plugins(self, plugin_dir: Path) -> int:
         """Dynamically load custom `.py` engine plugins from a directory."""
         if not plugin_dir.is_dir():
+            logger.warning("External plugin directory does not exist: %s", plugin_dir)
             return 0
         loaded = 0
         for py_file in sorted(plugin_dir.glob("*.py")):
             if py_file.name.startswith("_"):
                 continue
-            spec = importlib.util.spec_from_file_location(f"galunpacker_plugin_{py_file.stem}", py_file)
-            if not spec or not spec.loader:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            for attr in vars(module).values():
-                if (
-                    isinstance(attr, type)
-                    and issubclass(attr, BaseArchiveEngine)
-                    and attr is not BaseArchiveEngine
-                    and getattr(attr, "engine_id", "")
-                ):
-                    self.register(attr())
-                    loaded += 1
+            try:
+                spec = importlib.util.spec_from_file_location(f"galunpacker_plugin_{py_file.stem}", py_file)
+                if not spec or not spec.loader:
+                    continue
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                for attr in vars(module).values():
+                    if (
+                        isinstance(attr, type)
+                        and issubclass(attr, BaseArchiveEngine)
+                        and attr is not BaseArchiveEngine
+                        and getattr(attr, "engine_id", "")
+                    ):
+                        inst = attr()
+                        self.register(inst)
+                        logger.info("Loaded external plugin engine: %s (%s)", inst.engine_id, py_file.name)
+                        loaded += 1
+            except Exception as exc:
+                logger.warning("Failed to load plugin %s: %s", py_file, exc)
         return loaded
 
 

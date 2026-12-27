@@ -1,60 +1,141 @@
-"""KiriKiri2 / KiriKiriZ (.xp3) archive engine parser."""
+"""KiriKiri2 / KiriKiriZ (.xp3 & self-extracting .exe) archive engine parser."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import mmap
 import struct
 import zlib
 from pathlib import Path
-from typing import List
+from typing import BinaryIO, Iterator, List, Optional
 
+from galunpacker.core.crypto import xor_single_byte
 from galunpacker.core.models import ArchiveEntry
-from galunpacker.engines.base import BaseArchiveEngine
+from galunpacker.engines.base import (
+    ArchiveEncryptionError,
+    ArchiveSession,
+    BaseArchiveEngine,
+    ThreadLocalFileSession,
+)
 
 XP3_MAGIC = b"XP3\r\n \n\x1a\x8b\x67\x01"
+
+
+def _read_xp3_index_offset(fh: BinaryIO, base_offset: int, file_size: int) -> Optional[int]:
+    """Read relative index offset for XP3 v1 or v2 starting at `base_offset`."""
+    if base_offset + 19 > file_size:
+        return None
+    fh.seek(base_offset + 11)
+    first_qword = struct.unpack("<Q", fh.read(8))[0]
+    if first_qword == 0x17:
+        if base_offset + 40 > file_size:
+            return None
+        _minor_ver, _flags, _index_size, index_offset = struct.unpack("<IBQQ", fh.read(21))
+    else:
+        index_offset = first_qword
+    abs_idx = base_offset + index_offset
+    if not (base_offset + 19 <= abs_idx < file_size):
+        return None
+    return index_offset
+
+
+def _find_xp3_base_offset(path: Path, header: Optional[bytes] = None) -> Optional[int]:
+    """Return byte offset where XP3 archive starts (0 for .xp3, >0 for self-extracting .exe)."""
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return None
+    if file_size < 32:
+        return None
+
+    if header is None:
+        with path.open("rb") as f:
+            header = f.read(16)
+
+    if header.startswith(XP3_MAGIC):
+        return 0
+
+    # Support KiriKiri self-extracting .exe (PE stub followed by embedded XP3 archive)
+    if path.suffix.lower() == ".exe" and header.startswith(b"MZ") and file_size >= 4096:
+        try:
+            with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                pos = 0x200
+                while True:
+                    hit = mm.find(XP3_MAGIC, pos)
+                    if hit == -1:
+                        return None
+                    if _read_xp3_index_offset(f, hit, file_size) is not None:
+                        return hit
+                    pos = hit + len(XP3_MAGIC)
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 class KiriKiriXP3Engine(BaseArchiveEngine):
     engine_id = "kirikiri_xp3"
     name = "KiriKiri2 / KiriKiriZ (XP3)"
-    extensions = (".xp3",)
-    description = "吉里吉里引擎封包（支持标准 XP3 v1/v2、分段 zlib 压缩及常见简单加密）"
+    extensions = (".xp3", ".exe")
+    description = "吉里吉里引擎封包（支持 XP3 v1/v2、EXE 内嵌 XP3、链式索引、分段 zlib 及加密检测）"
     priority = 10
 
     def can_handle(self, path: Path, header: bytes) -> bool:
-        return header.startswith(XP3_MAGIC)
+        if header.startswith(XP3_MAGIC):
+            return True
+        if path.suffix.lower() == ".exe" and header.startswith(b"MZ"):
+            return _find_xp3_base_offset(path, header) is not None
+        return False
 
     def list_entries(self, path: Path) -> List[ArchiveEntry]:
         entries: List[ArchiveEntry] = []
+        base_offset = _find_xp3_base_offset(path)
+        if base_offset is None:
+            return entries
+
+        file_size = path.stat().st_size
+        index_chunks = bytearray()
+
         with path.open("rb") as f:
-            magic = f.read(11)
-            if magic != XP3_MAGIC:
+            index_offset = _read_xp3_index_offset(f, base_offset, file_size)
+            if index_offset is None:
                 return entries
 
-            first_qword = struct.unpack("<Q", f.read(8))[0]
-            # XP3 v2 header has 0x17 (23) followed by minor version, flag, index_size, index_offset
-            if first_qword == 0x17:
-                _minor_ver, _flags, _index_size, index_offset = struct.unpack("<IBQQ", f.read(21))
-            else:
-                index_offset = first_qword
+            cur_abs = base_offset + index_offset
+            seen_offsets = set()
+            while cur_abs not in seen_offsets and cur_abs < file_size:
+                seen_offsets.add(cur_abs)
+                f.seek(cur_abs)
+                flag_byte = f.read(1)
+                if not flag_byte:
+                    break
+                index_flags = flag_byte[0]
 
-            f.seek(index_offset)
-            flag_byte = f.read(1)
-            if not flag_byte:
-                return entries
-            index_flags = flag_byte[0]
+                if index_flags & 0x01:
+                    sizes_raw = f.read(16)
+                    if len(sizes_raw) < 16:
+                        break
+                    comp_size, _orig_size = struct.unpack("<QQ", sizes_raw)
+                    index_chunks.extend(zlib.decompress(f.read(comp_size)))
+                else:
+                    size_raw = f.read(8)
+                    if len(size_raw) < 8:
+                        break
+                    orig_size = struct.unpack("<Q", size_raw)[0]
+                    index_chunks.extend(f.read(orig_size))
 
-            if index_flags & 0x01:
-                comp_size, orig_size = struct.unpack("<QQ", f.read(16))
-                index_data = zlib.decompress(f.read(comp_size))
-                if len(index_data) != orig_size:
-                    pass  # tolerate slight size mismatches
-            else:
-                orig_size = struct.unpack("<Q", f.read(8))[0]
-                index_data = f.read(orig_size)
+                # Bit 7 (0x80) signals a chained continuation index offset
+                if index_flags & 0x80:
+                    next_raw = f.read(8)
+                    if len(next_raw) < 8:
+                        break
+                    next_rel = struct.unpack("<Q", next_raw)[0]
+                    cur_abs = base_offset + next_rel
+                else:
+                    break
 
         pos = 0
-        total_len = len(index_data)
-        mv = memoryview(index_data)
+        total_len = len(index_chunks)
+        mv = memoryview(index_chunks)
 
         while pos + 12 <= total_len:
             chunk_sig = bytes(mv[pos : pos + 4])
@@ -65,14 +146,14 @@ class KiriKiriXP3Engine(BaseArchiveEngine):
                 break
 
             if chunk_sig == b"File":
-                entry = self._parse_file_chunk(mv[pos:chunk_end], path)
+                entry = self._parse_file_chunk(mv[pos:chunk_end], path, base_offset)
                 if entry is not None:
                     entries.append(entry)
             pos = chunk_end
 
         return entries
 
-    def _parse_file_chunk(self, chunk: memoryview, archive_path: Path) -> ArchiveEntry | None:
+    def _parse_file_chunk(self, chunk: memoryview, archive_path: Path, base_offset: int) -> ArchiveEntry | None:
         pos = 0
         end = len(chunk)
         name = ""
@@ -101,7 +182,7 @@ class KiriKiriXP3Engine(BaseArchiveEngine):
                     seg_flags, seg_offset, seg_orig, seg_comp = struct.unpack_from("<IQQQ", chunk, seg_pos)
                     segments.append({
                         "flags": seg_flags,
-                        "offset": seg_offset,
+                        "offset": base_offset + seg_offset,
                         "orig_size": seg_orig,
                         "comp_size": seg_comp,
                     })
@@ -127,23 +208,48 @@ class KiriKiriXP3Engine(BaseArchiveEngine):
             extra={"segments": segments, "adler32": adler32},
         )
 
-    def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
+    def read_entry_from_file(self, fh: BinaryIO, path: Path, entry: ArchiveEntry) -> bytes:
         segments = entry.extra.get("segments", [])
         adler32 = entry.extra.get("adler32", 0)
         parts: List[bytes] = []
 
-        with path.open("rb") as f:
-            for seg in segments:
-                f.seek(seg["offset"])
-                raw = f.read(seg["comp_size"])
-                if seg["flags"] & 0x07:
+        for seg in segments:
+            fh.seek(seg["offset"])
+            raw = fh.read(seg["comp_size"])
+            if seg["flags"] & 0x07:
+                try:
                     raw = zlib.decompress(raw)
-                parts.append(raw)
+                except zlib.error as exc:
+                    if entry.is_encrypted:
+                        raise ArchiveEncryptionError(
+                            f"{path.name} 使用商业加密（如 cxdec/TPM），需通过 GARbro 桥接解包"
+                        ) from exc
+                    raise
+            parts.append(raw)
 
         data = b"".join(parts)
-        if entry.is_encrypted and adler32:
-            # Standard KiriKiri simple crypt (XOR with low byte of adler32)
-            key = adler32 & 0xFF
-            if key:
-                data = bytes(b ^ key for b in data)
+        if entry.is_encrypted:
+            if adler32:
+                key = adler32 & 0xFF
+                candidate = xor_single_byte(data, key) if key else data
+                if (zlib.adler32(candidate) & 0xFFFFFFFF) == adler32:
+                    return candidate
+                # Some archives mark the encrypted flag without transforming plaintext
+                if (zlib.adler32(data) & 0xFFFFFFFF) == adler32:
+                    return data
+                raise ArchiveEncryptionError(
+                    f"{path.name} 校验失败（疑似 cxdec / 厂商定制 XP3 加密），需通过 GARbro 桥接解包"
+                )
         return data
+
+    def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
+        with path.open("rb") as f:
+            return self.read_entry_from_file(f, path, entry)
+
+    @contextmanager
+    def open_session(self, path: Path) -> Iterator[ArchiveSession]:
+        session = ThreadLocalFileSession(self, path)
+        try:
+            yield session
+        finally:
+            session.close()

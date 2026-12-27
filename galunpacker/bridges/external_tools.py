@@ -8,6 +8,10 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from galunpacker.core.logging_utils import get_logger
+
+logger = get_logger("bridge")
+
 
 class ExternalToolBridge:
     """Auto-detects and invokes optional GARbro.Console.exe and FFmpeg binaries."""
@@ -74,6 +78,7 @@ class ExternalToolBridge:
         output_dir.mkdir(parents=True, exist_ok=True)
         before = set(output_dir.rglob("*"))
         cmd = [str(self.garbro_exe), "x", str(archive_path), "-o", str(output_dir), "-y"]
+        logger.info("Invoking GARbro CLI on %s", archive_path.name)
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -81,6 +86,7 @@ class ExternalToolBridge:
             timeout=300,
         )
         if proc.returncode != 0:
+            logger.warning("GARbro CLI exited with code %s for %s: %s", proc.returncode, archive_path.name, (proc.stderr or proc.stdout).strip()[:300])
             return []
         after = set(output_dir.rglob("*"))
         return sorted(p for p in (after - before) if p.is_file())

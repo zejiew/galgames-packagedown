@@ -40,15 +40,15 @@
 
 ## 核心特性
 
-- **多引擎原生解析**：覆盖 KiriKiri XP3、Ren'Py RPA、Artemis PFS、RPG Maker RGSSAD/MV/MZ、NScripter NSA/SAR/nscript.dat、BGI ARC、Majiro ARC、YU-RIS YPF、CatSystem2 INT、Unity AssetBundle、ZIP/APK、散装资源与通用二进制特征扫描（Universal Carver）。
-- **原生图像解码与格式转换**：内置 KiriKiri `TLG5.0` / `TLG0.0` 原生解码器，并支持将 `TLG` / `BMP` / `TGA` / `DDS` / `WebP` / `RPGMVP` 等一键无损转换为标准 `PNG`。
-- **智能资源分类引擎**：结合目录路径关键词、图像分辨率、宽高比及 **Alpha 透明通道检测**，精准区分 **CG 插画**、**透明角色立绘**、**场景背景** 与 **UI 界面小图**。
-- **多引擎剧情文本提取**：自动探测 `UTF-8` / `UTF-16LE` / `Shift-JIS (cp932)` / `GB18030` 编码，清洗引擎控制标签，提取说话角色与台词内容，汇总导出 `all_dialogues.txt` 与 `all_dialogues.json`。
-- **多线程并发提速**：基于 `ThreadPoolExecutor` 并行执行解包、解码与分类；针对大型 OP/ED 视频采用流式复制以降低内存占用；通用特征扫描器使用 `mmap` 零拷贝检索。
-- **双模式图形界面 + CLI**：
-  - Web Studio 内置暗色画廊（透明棋盘格预览立绘、灯箱高清大图）、HTML5 视频/音频播放器、剧情台词实时搜索；
-  - 原生桌面 GUI（PySide6）支持直接拖入整个游戏目录、实时进度与内置预览；
-  - CLI（Typer + Rich）支持彩色统计表格与脚本批处理。
+- **多引擎原生解析**：覆盖 KiriKiri XP3（含 EXE 内嵌自解压封包与链式索引）、Ren'Py RPA（安全反序列化防 RCE）、Artemis PFS（`pf2`/`pf6`/`pf8`）、RPG Maker RGSSAD/MV/MZ、NScripter NSA/SAR/nscript.dat（含 SPB/LZSS/NBZ）、BGI ARC、Majiro ARC、YU-RIS YPF、CatSystem2 INT、Unity AssetBundle（单趟流式提取）、ZIP/APK（自动修复日/中文编码）、散装资源与通用二进制特征扫描（Universal Carver，支持 PNG/Exif-JPEG/WebP/WAV/AVI/OGG/MP4 及区间去重）。
+- **原生图像解码与格式转换**：内置 KiriKiri **`TLG5.0` / `TLG6.0` / `TLG0.0`** 原生解码器与 PNG/JPEG 头部快检，并支持将 `TLG` / `BMP` / `TGA` / `DDS` / `WebP` / `RPGMVP` 等一键无损转换为标准 `PNG`。
+- **智能资源分类与音频细分**：结合目录路径关键词、图像分辨率、宽高比及 **Alpha 透明通道检测**，精准区分 **CG 插画**、**透明角色立绘**、**场景背景** 与 **UI 界面小图**；音频进一步自动细分为 **`bgm/`、`voice/`、`se/`** 子目录。
+- **多引擎剧情文本提取与二进制隔离**：基于 CJK 评分引擎快速精准区分 `UTF-8` / `UTF-16` / `Shift-JIS (cp932)` / `GB18030`，支持 **Ren'Py 编译脚本 `.rpyc` 安全 AST 提取** 与 **KiriKiri `.scn`（PSB/MDF）文本提取**，自动隔离 `.tjs` 与乱码二进制，汇总导出 `all_dialogues.txt` 与 `all_dialogues.json`。
+- **高性能并发与可取消架构**：前置分类预过滤避免无用解码、线程本地封包会话句柄复用、C 速 XOR 密钥流解密、全链路 `cancel_event` 任务取消与加密封包自动触发 GARbro 兜底。
+- **三端界面与工程化能力**：
+  - **Web Studio**：路径访问白名单鉴权 + 全量 XSS 转义、动态缩略图接口 (`/api/thumb`) + 画廊分页搜索、音频 BGM/Voice/SE 子筛选、灯箱左右翻页下载、UI/其他标签页、剧情下载与任务取消；
+  - **原生桌面 GUI（PySide6）**：虚拟化表格支持数万条目秒级筛选、右键定位文件、后台异步扫描与取消、实时运行诊断日志面板与 `QSettings` 高级配置持久化；
+  - **命令行 CLI（Typer + Rich）**：支持 `--json` 机器可读输出、`--plugin-dir` 外部插件加载、`--garbro-path` / `--ffmpeg-path` / `--rpgmaker-key` 与 `--verbose` 调试日志。
 
 ---
 
@@ -56,18 +56,18 @@
 
 | 引擎 | 支持扩展名 / 魔数 | 解析与解密能力 |
 | --- | --- | --- |
-| **KiriKiri2 / KiriKiriZ (吉里吉里)** | `.xp3`, `.tlg`, `.ks`, `.tjs` | XP3 v1/v2 索引解析、分段 zlib 解压、常见 Adler32 简单加密、原生 TLG5/TLG0 转 PNG |
-| **Ren'Py** | `.rpa`, `.rpy` | RPA-2.0 / RPA-3.0 / RPA-3.2 索引反混淆、前缀还原与对话提取 |
-| **Artemis Engine** | `.pfs`, `.ast` | `pf2` / `pf6` / `pf8` 封包解析及 `pf8` SHA-1 密钥流自动解密 |
-| **RPG Maker (XP / VX / Ace / MV / MZ)** | `.rgssad`, `.rgss2a`, `.rgss3a`, `.rpgmvp`, `.png_`, `.ogg_`, `.m4a_` | RGSS LCG 密钥流解密、MV/MZ 加密资源头还原、`Map*.json`/`CommonEvents.json` 对话提取 |
-| **NScripter / ONScripter** | `.nsa`, `.sar`, `nscript.dat` | NSA/SAR 索引与 LZSS 解压、`nscript.dat` (XOR `0x84`) 剧本解密 |
+| **KiriKiri2 / KiriKiriZ (吉里吉里)** | `.xp3`, `.exe`, `.tlg`, `.ks`, `.scn` | XP3 v1/v2、EXE 内嵌自解压封包、链式索引、Adler32 加密校验与兜底、原生 TLG5/TLG6/TLG0 转 PNG、PSB/MDF 剧本提取 |
+| **Ren'Py** | `.rpa`, `.rpy`, `.rpyc` | RPA-2.0/3.0/3.2 安全反序列化解析、编译 `.rpyc` 沙箱 AST 对话与分支选项提取 |
+| **Artemis Engine** | `.pfs`, `.ast` | `pf2` / `pf6` / `pf8` 封包解析及 `pf8` 高速分块 SHA-1 密钥流解密 |
+| **RPG Maker (XP / VX / Ace / MV / MZ)** | `.rgssad`, `.rgss2a`, `.rgss3a`, `.rpgmvp`, `.png_`, `.ogg_`, `.m4a_` | RGSS LCG 密钥流解密、MV/MZ 相对路径保留与 `www/data/System.json` / 手动 Key 解密、`Map*.json` 对话/选项/字幕提取 |
+| **NScripter / ONScripter** | `.nsa`, `.sar`, `nscript.dat` | NSA/SAR 索引与 SPB / LZSS / NBZ 解压、`nscript.dat` (XOR `0x84`) 剧本解密 |
 | **BGI / Ethornell** | `.arc` | `PackFile` v1 与 `BURIKO ARC20` v2 封包解析 |
 | **Majiro Engine** | `.arc` | `MajiroArcV1.000` / `V2.000` / `V3.000` 封包解析 |
 | **YU-RIS Engine** | `.ypf` | 常见版本 YPF 文件名反混淆与 zlib 解压 |
-| **CatSystem2** | `.int` | KIF 封包索引解析与提取 |
-| **Unity Engine** | `.assets`, `.unity3d`, `.bundle`, `.ab` | 提取 `Texture2D` / `Sprite` / `AudioClip` / `TextAsset`（需可选安装 `UnityPy`） |
-| **ZIP / APK / 散装资源** | `.zip`, `.apk`, `.pak`, 游戏目录 | 兼容未封包或标准压缩包封装的 Steam / 独立视觉小说 |
-| **通用二进制特征扫描器 (Universal Carver)** | 任意未知未加密封包 | 万用兜底：直接定位并切分 `PNG` / `JPG` / `WebP` / `WAV` / `AVI` / `OGG` 流 |
+| **CatSystem2** | `.int` | 未加密 KIF 封包解析，含 `__key__.dat` 加密封包自动识别交由 GARbro 兜底 |
+| **Unity Engine** | `.assets`, `.unity3d`, `.bundle`, `.ab` | 单趟流式提取 `Texture2D` / `Sprite` / `AudioClip` / `TextAsset`（需可选安装 `UnityPy`） |
+| **ZIP / APK / 散装资源** | `.zip`, `.apk`, `.pak`, 游戏目录 | 兼容标准压缩包并自动修复日/中文（CP932/GB18030）文件名乱码 |
+| **通用二进制特征扫描器 (Universal Carver)** | 任意未知未加密封包 | 万用兜底：精确切分 `PNG` / Exif-`JPG` / `WebP` / `WAV` / `AVI` / `OGG` / `MP4` 流并自动重叠去重 |
 | **GARbro 外部引擎桥接（可选）** | 400+ 商业引擎格式 | 遇到冷门强加密引擎时自动委托 `GARbro.Console.exe` 解包并接管分类预览 |
 
 ---
@@ -158,20 +158,20 @@ python main.py gui
 ### 3. 高速命令行 CLI
 
 ```bash
-# 查看所有已注册内置引擎及外部桥接工具（GARbro / FFmpeg）状态
-python main.py engines
+# 查看所有已注册内置引擎及外部桥接工具（GARbro / FFmpeg）状态（支持 --json / --plugin-dir）
+python main.py engines --json
 
 # 扫描并识别游戏目录或封包中的引擎与资源列表
-python main.py inspect "D:\Games\MyGalgame"
+python main.py inspect "D:\Games\MyGalgame" --json
 
 # 一键高速解包整个游戏目录并按分类整理输出
 python main.py extract "D:\Games\MyGalgame" -o "./extracted_output"
 
-# 仅提取 CG、角色立绘 和 剧情文本（使用 12 线程）
-python main.py extract "D:\Games\data.xp3" -o "./output" -c cg -c sprite -c script -w 12
+# 仅提取 CG、角色立绘 和 剧情文本（使用 12 线程，输出 JSON 报告，加载自定义插件）
+python main.py extract "D:\Games\data.xp3" -o "./output" -c cg -c sprite -c script -w 12 --plugin-dir ./my_plugins --json
 
-# 开启 FFmpeg 自动将老旧 mpg/wmv/avi/ogv 视频转码为 mp4
-python main.py extract "D:\Games\MyGalgame" -o "./output" --transcode-video
+# 开启 FFmpeg 自动将老旧 mpg/wmv/avi/ogv 视频转码为 mp4，或手动指定 RPG Maker MV/MZ 密钥
+python main.py extract "D:\Games\MyGalgame" -o "./output" --transcode-video --rpgmaker-key 00112233445566778899aabbccddeeff
 ```
 
 ---
@@ -186,7 +186,10 @@ extracted_output/
 ├── sprite/                 # 角色立绘（透明 PNG / 差分立绘）
 ├── bg/                     # 场景背景
 ├── video/                  # OP / ED / 过场动画
-├── audio/                  # BGM / 角色语音 / 音效
+├── audio/                  # BGM / 角色语音 / 音效（自动细分）
+│   ├── bgm/                # 背景音乐
+│   ├── voice/              # 角色语音
+│   └── se/                 # 音效 SE
 ├── script/                 # 原始剧本文件 + 清洗汇总后的可读文本
 │   ├── all_dialogues.txt   # 按文件与角色整理好的可读剧情文本
 │   └── all_dialogues.json  # 结构化对话数据（含 speaker / text / source_file / line_number）
@@ -249,9 +252,11 @@ galgames-packagedown/
 ├── galunpacker/
 │   ├── core/
 │   │   ├── models.py                    # 核心数据结构（ArchiveEntry / AssetCategory / ExtractResult 等）
+│   │   ├── crypto.py                    # 高速单字节 / 分块多字节 XOR 解密工具
+│   │   ├── logging_utils.py             # 统一日志配置与诊断日志通道
 │   │   ├── registry.py                  # 引擎插件注册表与自动探测管道
-│   │   ├── classifier.py                # 智能资源分类器（路径 + 分辨率 + Alpha 透明通道）
-│   │   └── extractor.py                 # 多线程并行扫描与解包调度核心
+│   │   ├── classifier.py                # 智能资源分类器（路径 + 分辨率 + Alpha + 音频细分）
+│   │   └── extractor.py                 # 多线程并行扫描、会话复用、前置过滤与可取消解包调度核心
 │   ├── engines/                         # 12 套内置多引擎原生解析器
 │   │   ├── base.py
 │   │   ├── kirikiri_xp3.py

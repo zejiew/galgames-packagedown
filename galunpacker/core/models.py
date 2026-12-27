@@ -83,6 +83,7 @@ class ExtractedAsset:
     category: AssetCategory
     size: int
     engine_id: str
+    subcategory: Optional[str] = None
     converted_from: Optional[str] = None
     width: Optional[int] = None
     height: Optional[int] = None
@@ -106,6 +107,7 @@ class ExtractOptions:
     overwrite: bool = True
     garbro_path: Optional[str] = None
     ffmpeg_path: Optional[str] = None
+    rpgmaker_key: Optional[str] = None  # Optional 32-hex-char MV/MZ encryptionKey override
 
 
 @dataclass(slots=True)
@@ -148,6 +150,7 @@ class ExtractResult:
     script_export_txt: Optional[str] = None
     script_export_json: Optional[str] = None
     elapsed_seconds: float = 0.0
+    cancelled: bool = False
     errors: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -161,6 +164,7 @@ class ExtractResult:
             "script_export_txt": self.script_export_txt,
             "script_export_json": self.script_export_json,
             "elapsed_seconds": round(self.elapsed_seconds, 3),
+            "cancelled": self.cancelled,
             "errors": self.errors,
             "assets": [
                 {
@@ -168,6 +172,7 @@ class ExtractResult:
                     "output_path": a.output_path,
                     "category": a.category.value,
                     "category_zh": a.category.label_zh,
+                    "subcategory": a.subcategory,
                     "size": a.size,
                     "engine_id": a.engine_id,
                     "converted_from": a.converted_from,

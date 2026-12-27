@@ -2,27 +2,140 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import mmap
 import struct
 from pathlib import Path
-from typing import List
+from typing import BinaryIO, Iterator, List, Optional
 
 from galunpacker.core.models import ArchiveEntry
-from galunpacker.engines.base import BaseArchiveEngine
+from galunpacker.engines.base import ArchiveSession, BaseArchiveEngine, ThreadLocalFileSession
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 PNG_IEND = b"IEND\xaeB`\x82"
 JPEG_SIG = b"\xff\xd8\xff"
-JPEG_EOI = b"\xff\xd9"
 OGG_SIG = b"OggS\x00\x02"
 RIFF_SIG = b"RIFF"
+FTYP_SIG = b"ftyp"
+
+_MP4_BOX_TYPES = {
+    b"ftyp",
+    b"moov",
+    b"mdat",
+    b"free",
+    b"skip",
+    b"wide",
+    b"pnot",
+    b"udta",
+    b"meta",
+    b"uuid",
+    b"styp",
+    b"sidx",
+    b"moof",
+    b"mfra",
+    b"pdin",
+    b"mehd",
+}
+
+
+def _find_jpeg_end(mm: mmap.mmap, start: int, file_size: int, max_size: int = 32 * 1024 * 1024) -> Optional[int]:
+    """Walk JPEG segment headers accurately so embedded Exif thumbnail EOI markers do not truncate."""
+    limit = min(file_size, start + max_size)
+    cur = start + 2  # past SOI (FF D8)
+
+    while cur + 2 <= limit:
+        if mm[cur] != 0xFF:
+            return None
+        while cur < limit and mm[cur] == 0xFF:
+            cur += 1
+        if cur >= limit:
+            return None
+
+        marker = mm[cur]
+        cur += 1
+
+        if marker == 0xD9:  # EOI
+            return cur
+        if marker == 0xD8:  # Unexpected nested SOI outside APPn
+            return None
+        if marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+
+        if cur + 2 > limit:
+            return None
+        seg_len = (mm[cur] << 8) | mm[cur + 1]
+        if seg_len < 2 or cur + seg_len > limit:
+            return None
+        cur += seg_len
+
+        if marker == 0xDA:  # Start of Scan (SOS) -> scan entropy-coded data for real marker
+            while cur < limit:
+                ff = mm.find(b"\xff", cur, limit)
+                if ff == -1 or ff + 1 >= limit:
+                    return None
+                nxt = mm[ff + 1]
+                if nxt == 0x00 or nxt == 0xFF or (0xD0 <= nxt <= 0xD7):
+                    cur = ff + 2
+                    continue
+                cur = ff
+                break
+    return None
+
+
+def _carve_mp4_end(mm: mmap.mmap, start: int, file_size: int) -> Optional[tuple[int, str]]:
+    """Walk top-level ISO BMFF boxes starting at `start` (ftyp box) and return (end, ext)."""
+    if start < 0 or start + 16 > file_size:
+        return None
+    ftyp_size = struct.unpack_from(">I", mm, start)[0]
+    if not (16 <= ftyp_size <= 256) or start + ftyp_size > file_size:
+        return None
+    brand = mm[start + 8 : start + 12]
+    if not all(32 <= b <= 126 for b in brand):
+        return None
+
+    cur = start
+    has_moov = False
+    has_mdat = False
+    box_count = 0
+
+    while cur + 8 <= file_size:
+        box_size = struct.unpack_from(">I", mm, cur)[0]
+        box_type = mm[cur + 4 : cur + 8]
+        if box_type not in _MP4_BOX_TYPES:
+            break
+        if box_size == 1:
+            if cur + 16 > file_size:
+                break
+            box_size = struct.unpack_from(">Q", mm, cur + 8)[0]
+            if box_size < 16:
+                break
+        elif box_size == 0:
+            box_size = file_size - cur
+        elif box_size < 8:
+            break
+
+        if cur + box_size > file_size:
+            break
+        if box_type == b"moov":
+            has_moov = True
+        elif box_type == b"mdat":
+            has_mdat = True
+        cur += box_size
+        box_count += 1
+        if box_count > 10000:
+            break
+
+    if not (has_moov and has_mdat) or (cur - start) < 128:
+        return None
+    ext = ".m4a" if brand == b"M4A " else ".mp4"
+    return cur, ext
 
 
 class GenericCarverEngine(BaseArchiveEngine):
     engine_id = "generic_carver"
     name = "通用二进制特征扫描器 (Universal Carver)"
     extensions = (".pak", ".dat", ".bin", ".arc", ".pck", ".res", ".data")
-    description = "万用兜底扫描器：从未知未加密封包中直接识别并切分 PNG / JPG / WebP / WAV / OGG / MP4 资源"
+    description = "万用兜底扫描器：从未知未加密封包中直接识别并切分 PNG / JPG / WebP / WAV / AVI / OGG / MP4 资源"
     priority = 95
 
     def can_handle(self, path: Path, header: bytes) -> bool:
@@ -30,7 +143,10 @@ class GenericCarverEngine(BaseArchiveEngine):
         if path.stat().st_size < 256:
             return False
         ext = path.suffix.lower()
-        standalone = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ogg", ".wav", ".mp3", ".mp4", ".webm", ".txt", ".json"}
+        standalone = {
+            ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+            ".ogg", ".wav", ".mp3", ".mp4", ".m4a", ".webm", ".txt", ".json",
+        }
         if ext in standalone:
             return False
         return True
@@ -68,7 +184,7 @@ class GenericCarverEngine(BaseArchiveEngine):
                     idx += 1
                 pos = end
 
-            # 2. Carve RIFF containers (WebP / WAV / AVI) — exact size in header!
+            # 2. Carve RIFF containers (WebP / WAV / AVI) — exact size in header
             pos = 0
             riff_idx = 0
             while True:
@@ -96,7 +212,34 @@ class GenericCarverEngine(BaseArchiveEngine):
                 else:
                     pos = start + 4
 
-            # 3. Carve JPEGs (FFD8FF + JFIF/Exif/quantization marker -> FFD9)
+            # 3. Carve ISO BMFF MP4 / M4A containers
+            pos = 4
+            mp4_idx = 0
+            while True:
+                ftyp_pos = mm.find(FTYP_SIG, pos)
+                if ftyp_pos == -1:
+                    break
+                start = ftyp_pos - 4
+                carved = _carve_mp4_end(mm, start, file_size)
+                if carved is not None:
+                    end, ext = carved
+                    size = end - start
+                    found.append(
+                        ArchiveEntry(
+                            name=f"carved/video_{mp4_idx:05d}{ext}",
+                            size=size,
+                            offset=start,
+                            compressed_size=size,
+                            archive_path=str(path),
+                            engine_id=self.engine_id,
+                        )
+                    )
+                    mp4_idx += 1
+                    pos = end + 4
+                else:
+                    pos = ftyp_pos + 4
+
+            # 4. Carve JPEGs via accurate segment walking (handles Exif thumbnails safely)
             pos = 0
             jpg_idx = 0
             while True:
@@ -104,10 +247,9 @@ class GenericCarverEngine(BaseArchiveEngine):
                 if start == -1 or start + 4 > file_size:
                     break
                 marker = mm[start + 3]
-                if marker in (0xE0, 0xE1, 0xDB, 0xC0):
-                    eoi = mm.find(JPEG_EOI, start + 4)
-                    if eoi != -1:
-                        end = eoi + 2
+                if marker in (0xE0, 0xE1, 0xE2, 0xDB, 0xC0, 0xC2):
+                    end = _find_jpeg_end(mm, start, file_size)
+                    if end is not None:
                         size = end - start
                         if 512 <= size <= 32 * 1024 * 1024:
                             found.append(
@@ -125,7 +267,7 @@ class GenericCarverEngine(BaseArchiveEngine):
                             continue
                 pos = start + 3
 
-            # 4. Carve OGG streams (OggS BOS -> next OggS BOS or EOF / max 25MB)
+            # 5. Carve OGG streams (OggS BOS -> walk pages to EOS)
             ogg_starts: List[int] = []
             pos = 0
             while True:
@@ -137,7 +279,6 @@ class GenericCarverEngine(BaseArchiveEngine):
 
             for i, start in enumerate(ogg_starts):
                 end = ogg_starts[i + 1] if i + 1 < len(ogg_starts) else min(file_size, start + 25 * 1024 * 1024)
-                # Walk OggS pages to get exact stream end
                 cur = start
                 last_valid_end = start
                 while cur + 27 <= end and mm[cur : cur + 4] == b"OggS":
@@ -166,11 +307,29 @@ class GenericCarverEngine(BaseArchiveEngine):
                         )
                     )
 
-        # Deduplicate overlapping hits by offset
-        found.sort(key=lambda e: e.offset)
-        return found
+        # True interval deduplication: keep outer/earlier containers, drop nested overlapping hits
+        found.sort(key=lambda e: (e.offset, -e.size))
+        deduped: List[ArchiveEntry] = []
+        last_end = 0
+        for entry in found:
+            if entry.offset < last_end:
+                continue
+            deduped.append(entry)
+            last_end = entry.offset + entry.size
+        return deduped
+
+    def read_entry_from_file(self, fh: BinaryIO, path: Path, entry: ArchiveEntry) -> bytes:
+        fh.seek(entry.offset)
+        return fh.read(entry.size)
 
     def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
         with path.open("rb") as f:
-            f.seek(entry.offset)
-            return f.read(entry.size)
+            return self.read_entry_from_file(f, path, entry)
+
+    @contextmanager
+    def open_session(self, path: Path) -> Iterator[ArchiveSession]:
+        session = ThreadLocalFileSession(self, path)
+        try:
+            yield session
+        finally:
+            session.close()

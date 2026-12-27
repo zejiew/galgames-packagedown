@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import struct
 from pathlib import Path
-from typing import List
+from typing import BinaryIO, Iterator, List
 
 from galunpacker.core.models import ArchiveEntry
-from galunpacker.engines.base import BaseArchiveEngine
+from galunpacker.engines.base import ArchiveSession, BaseArchiveEngine, ThreadLocalFileSession
 
 BGI_V1_MAGIC = b"PackFile    "
 BGI_V2_MAGIC = b"BURIKO ARC20"
@@ -57,7 +58,18 @@ class BGIArchiveEngine(BaseArchiveEngine):
                 )
         return entries
 
+    def read_entry_from_file(self, fh: BinaryIO, path: Path, entry: ArchiveEntry) -> bytes:
+        fh.seek(entry.offset)
+        return fh.read(entry.size)
+
     def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
         with path.open("rb") as f:
-            f.seek(entry.offset)
-            return f.read(entry.size)
+            return self.read_entry_from_file(f, path, entry)
+
+    @contextmanager
+    def open_session(self, path: Path) -> Iterator[ArchiveSession]:
+        session = ThreadLocalFileSession(self, path)
+        try:
+            yield session
+        finally:
+            session.close()

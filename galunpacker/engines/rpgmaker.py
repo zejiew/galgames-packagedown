@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import struct
 from pathlib import Path
-from typing import List
+from typing import BinaryIO, Iterator, List
 
 from galunpacker.core.models import ArchiveEntry
-from galunpacker.engines.base import BaseArchiveEngine
+from galunpacker.engines.base import (
+    ArchiveEncryptionError,
+    ArchiveSession,
+    BaseArchiveEngine,
+    ThreadLocalFileSession,
+)
 
 RGSSAD_MAGIC = b"RGSSAD\x00"
 RPGMV_MAGIC = b"RPGMV\x00\x00\x00"
@@ -19,18 +25,27 @@ def _advance_key(key: int) -> int:
 
 
 def _decrypt_rgss_bytes(data: bytes, key: int) -> bytes:
-    out = bytearray(data)
-    cur_key = key
-    i = 0
-    n = len(out)
-    while i < n:
-        key_bytes = struct.pack("<I", cur_key)
-        for j in range(4):
-            if i + j >= n:
-                break
-            out[i + j] ^= key_bytes[j]
-        cur_key = _advance_key(cur_key)
-        i += 4
+    n = len(data)
+    if n == 0:
+        return data
+    num_words = (n + 3) // 4
+    ks = bytearray(num_words * 4)
+    cur_key = key & 0xFFFFFFFF
+    pack_into = struct.pack_into
+    for pos in range(0, num_words * 4, 4):
+        pack_into("<I", ks, pos, cur_key)
+        cur_key = (cur_key * 7 + 3) & 0xFFFFFFFF
+
+    out = bytearray(n)
+    mv_d = memoryview(data)
+    mv_k = memoryview(ks)
+    chunk = 65536
+    for off in range(0, n, chunk):
+        end = min(off + chunk, n)
+        size = end - off
+        d_int = int.from_bytes(mv_d[off:end], "little")
+        k_int = int.from_bytes(mv_k[off:end], "little")
+        out[off:end] = (d_int ^ k_int).to_bytes(size, "little")
     return bytes(out)
 
 
@@ -61,7 +76,7 @@ class RPGMakerEngine(BaseArchiveEngine):
                 return self._list_rgss_v3(path)
             return []
 
-        # Single encrypted MV/MZ file
+        # Single encrypted MV/MZ file — preserve meaningful RPG Maker subfolder path (img/*, audio/*)
         ext_map = {
             ".rpgmvp": ".png",
             ".png_": ".png",
@@ -71,6 +86,16 @@ class RPGMakerEngine(BaseArchiveEngine):
             ".m4a_": ".m4a",
         }
         out_name = path.stem + ext_map.get(path.suffix.lower(), ".bin")
+        rel_parts = list(path.parts)
+        for anchor in ("img", "audio", "movies"):
+            for i in range(len(rel_parts) - 2, -1, -1):
+                if rel_parts[i].lower() == anchor:
+                    out_name = "/".join((*rel_parts[i:-1], out_name))
+                    break
+            else:
+                continue
+            break
+
         size = max(0, path.stat().st_size - 16)
         return [
             ArchiveEntry(
@@ -159,18 +184,44 @@ class RPGMakerEngine(BaseArchiveEngine):
                 )
         return entries
 
+    def read_entry_from_file(self, fh: BinaryIO, path: Path, entry: ArchiveEntry) -> bytes:
+        mode = entry.extra.get("mode", "rgss")
+        if mode == "mv_single":
+            return self._decrypt_mv_single(
+                path,
+                entry.extra.get("orig_ext", ""),
+                custom_hex_key=entry.extra.get("rpgmaker_key"),
+            )
+
+        fh.seek(entry.offset)
+        raw = fh.read(entry.size)
+        return _decrypt_rgss_bytes(raw, entry.extra.get("key", 0))
+
     def read_entry(self, path: Path, entry: ArchiveEntry) -> bytes:
         mode = entry.extra.get("mode", "rgss")
         if mode == "mv_single":
-            return self._decrypt_mv_single(path, entry.extra.get("orig_ext", ""))
+            return self._decrypt_mv_single(
+                path,
+                entry.extra.get("orig_ext", ""),
+                custom_hex_key=entry.extra.get("rpgmaker_key"),
+            )
 
         with path.open("rb") as f:
-            f.seek(entry.offset)
-            raw = f.read(entry.size)
-        return _decrypt_rgss_bytes(raw, entry.extra.get("key", 0))
+            return self.read_entry_from_file(f, path, entry)
+
+    @contextmanager
+    def open_session(self, path: Path) -> Iterator[ArchiveSession]:
+        if path.suffix.lower() in (".rgssad", ".rgss2a", ".rgss3a"):
+            session: ArchiveSession = ThreadLocalFileSession(self, path)
+        else:
+            session = ArchiveSession(self, path)
+        try:
+            yield session
+        finally:
+            session.close()
 
     @staticmethod
-    def _decrypt_mv_single(path: Path, orig_ext: str) -> bytes:
+    def _decrypt_mv_single(path: Path, orig_ext: str, custom_hex_key: str | None = None) -> bytes:
         raw = path.read_bytes()
         if len(raw) < 32:
             return raw
@@ -179,11 +230,21 @@ class RPGMakerEngine(BaseArchiveEngine):
             # First 16 bytes of a PNG are deterministic: \x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR
             body[:16] = PNG_HEADER
         else:
-            # Try locating System.json encryptionKey in parent directories
-            key_bytes = RPGMakerEngine._find_mv_key(path)
+            key_bytes = None
+            if custom_hex_key and len(custom_hex_key.strip()) == 32:
+                try:
+                    key_bytes = bytes.fromhex(custom_hex_key.strip())
+                except ValueError:
+                    key_bytes = None
+            if key_bytes is None:
+                key_bytes = RPGMakerEngine._find_mv_key(path)
             if key_bytes and len(key_bytes) == 16:
                 for i in range(16):
                     body[i] ^= key_bytes[i]
+            else:
+                raise ArchiveEncryptionError(
+                    f"RPG Maker MV/MZ 加密音频 {path.name} 缺少 System.json encryptionKey"
+                )
         return bytes(body)
 
     @staticmethod
@@ -191,13 +252,14 @@ class RPGMakerEngine(BaseArchiveEngine):
         import json
 
         for parent in path.parents:
-            sys_json = parent / "data" / "System.json"
-            if sys_json.is_file():
-                try:
-                    data = json.loads(sys_json.read_text(encoding="utf-8"))
-                    hex_key = data.get("encryptionKey", "")
-                    if len(hex_key) == 32:
-                        return bytes.fromhex(hex_key)
-                except Exception:
-                    return None
+            for rel_sys in (Path("data") / "System.json", Path("www") / "data" / "System.json"):
+                sys_json = parent / rel_sys
+                if sys_json.is_file():
+                    try:
+                        data = json.loads(sys_json.read_text(encoding="utf-8"))
+                        hex_key = data.get("encryptionKey", "")
+                        if len(hex_key) == 32:
+                            return bytes.fromhex(hex_key)
+                    except Exception:
+                        continue
         return None
